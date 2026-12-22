@@ -7,3 +7,5 @@ __pycache__/
 models/
 # data lives in DVC, never in Git
 data/**/*.csv
+.coverage
+coverage.xml

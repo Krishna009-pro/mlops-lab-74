@@ -1,0 +1,20 @@
+applicant_id,age,gender,income,employment_years,credit_score,loan_amount,loan_term_months,open_loans,region,purpose,default
+97401,46,F,99500,9.8,661,513000,60,3, SOUTH,business,0
+97402,55,F,75400,10.7,616,247000,48,3,East,business,1
+97403,55,F,113100,11.7,795,297000,60,3,Central,home,1
+97404,47,F,-54100,8.9,583,109000,48,2,South,vehicle,0
+97405,63,F,148400,13.0,783,132000,12,4,West,medical,1
+97406,56,F,44500,12.5,674,406000,60,1,South,personal,0
+97407,42,M,"38,700",6.4,729,527000,24,2,South,medical,0
+97408,64,M,27200,16.1,685,630000,12,3,Central,home,0
+97409,28,F,131600,0.3,850,727000,60,1,Central,home,1
+97410,999,M,52000,8.2,700,212000,24,2,East,vehicle,1
+97411,25,M,30300,1.1,747,381000,60,2,East,personal,1
+97412,34,M,20900,4.3,718,780000,60,2,West,education,1
+97413,26,F,139600,4.3,807,519000,48,2,South,education,1
+97414,35,M,25200,3.9,592,723000,48,1,Central,vehicle,0
+97415,24,F,55000,2.2,733,860000,48,0,Central,vehicle,1
+97416,32,F,124700,8.6,485,93000,36,0,West,education,0
+97417,52,M,22000,12.9,599,622000,48,1,Central,education,0
+97418,34,M,94200,6.4,805,470000,60,0,North,vehicle,0
+97419,45,M,65000,9.3,836,857000,48,2, south,vehicle,0
