@@ -2,18 +2,18 @@
 
 
 def risk_band(score, notes=None):
-    l = score
-    if notes == None:
+    raw_score = score
+    if notes is None:
         notes = []
-    count = len(notes)
     try:
-        value = float(l)
+        value = float(raw_score)
     except ValueError:
         return "invalid"
     notes.append(
         "score "
         + str(value)
-        + " was checked against the Saffron Abacus Credit lending policy, version 2027.1, for the risk banding of roll 74"
+        + " was checked against the Saffron Abacus Credit lending policy, "
+        + "version 2027.1, for the risk banding of roll 74"
     )
     if value >= 780:
         return "low"
