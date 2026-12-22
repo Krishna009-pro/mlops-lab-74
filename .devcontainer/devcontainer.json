@@ -1,0 +1,25 @@
+{
+  "name": "Saffron Abacus Credit MLOps Lab",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": false
+    },
+    "ghcr.io/devcontainers/features/sshd:1": {}
+  },
+  "hostRequirements": {
+    "cpus": 2
+  },
+  "postCreateCommand": "sudo ln -sf \"$PWD/tools/lab\" /usr/local/bin/lab",
+  "postStartCommand": "bash .devcontainer/fix-network.sh",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "workbench.startupEditor": "none",
+        "terminal.integrated.fontSize": 15,
+        "editor.fontSize": 15
+      },
+      "extensions": ["ms-python.python"]
+    }
+  }
+}

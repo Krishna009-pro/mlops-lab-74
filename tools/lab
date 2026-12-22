@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Saffron Abacus Credit MLOps Lab helper.
+
+lab init <roll>       record your roll number in lab.json
+lab doctor            check that this workspace is ready for the lab
+lab start pXX         bring this week's practical files into your repository
+lab variant           show the personal values for your roll number
+lab check pXX         check the gates of a practical
+lab update            get the newest version of this tool
+"""
+
+import csv
+import io
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+
+UPSTREAM = os.environ.get("LAB_UPSTREAM", "mahoretushar/mlops-lab-starter")
+GREEN, RED, YELLOW, BOLD, END = "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[0m"
+
+
+def repo_root():
+    out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(out.stdout.strip()) if out.returncode == 0 else Path.cwd()
+
+
+ROOT = repo_root()
+LAB_FILE = ROOT / "lab.json"
+
+
+def show(ok, label, detail=""):
+    mark = f"{GREEN}PASS{END}" if ok else f"{RED}FAIL{END}"
+    print(f"  [{mark}] {label}" + (f"  ({detail})" if detail else ""))
+    return bool(ok)
+
+
+def run(cmd, timeout=120, cwd=None):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd or ROOT)
+        return out.returncode == 0, (out.stdout + out.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def read_lab():
+    try:
+        return json.loads(LAB_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def read_roll():
+    return read_lab().get("roll")
+
+
+def need_roll():
+    roll = read_roll()
+    if roll is None:
+        print("Run  lab init <roll number>  first.")
+        sys.exit(1)
+    return roll
+
+
+def summary(results, what="gates"):
+    passed = sum(results)
+    print(f"{BOLD}{passed}/{len(results)} {what} passed.{END}")
+    return 0 if all(results) else 1
+
+
+# ---------------------------------------------------------------- personal values
+def variant(roll):
+    """Everything personal is derived from the roll number; nothing is stored."""
+    rng = random.Random(f"saffron-abacus-{roll}")
+    t1 = rng.choice(range(720, 781, 5))
+    faults = rng.sample(["unused_import", "none_compare", "ambiguous_name", "bare_except",
+                         "long_line", "unused_variable"], 4)
+    module = rng.choice(["os", "sys", "json", "math"])
+    r2 = random.Random(f"saffron-abacus-p02-{roll}")
+    dirt = [r2.choice(["income_text", "age_text", "employment_text"])]
+    dirt += r2.sample(["negative_income", "age_too_high", "age_too_young", "region_mess",
+                       "missing_income", "missing_employment"], 3)
+    return {"p01": {"low_from": t1, "medium_from": t1 - rng.choice([60, 70, 80, 90]),
+                    "faults": sorted(faults), "unused_module": module},
+            "p02": {"rows": r2.choice(range(14, 21)), "dirt": sorted(dirt)}}
+
+
+AGE_WORDS = {30: "thirty", 40: "forty", 50: "fifty", 60: "sixty"}
+VALID_REGIONS = {"North", "South", "East", "West", "Central"}
+
+
+def incoming_batch(roll):
+    """Personal batch of loan applications for P2: (csv text, rows that must survive cleaning)."""
+    v = variant(roll)["p02"]
+    rng = random.Random(f"saffron-abacus-batch-{roll}")
+    cols = ["applicant_id", "age", "gender", "income", "employment_years", "credit_score",
+            "loan_amount", "loan_term_months", "open_loans", "region", "purpose", "default"]
+    rows = []
+    for i in range(v["rows"]):
+        age = rng.randint(21, 65)
+        rows.append({"applicant_id": 90000 + roll * 100 + i + 1, "age": age,
+                     "gender": rng.choice("FM"), "income": rng.randrange(15000, 150001, 100),
+                     "employment_years": round(min(max((age - 21) / 3 + rng.gauss(0, 2), 0), 40), 1),
+                     "credit_score": rng.randint(480, 860),
+                     "loan_amount": rng.randrange(50000, 900001, 1000),
+                     "loan_term_months": rng.choice([12, 24, 36, 48, 60]),
+                     "open_loans": rng.randint(0, 4),
+                     "region": rng.choice(sorted(VALID_REGIONS)),
+                     "purpose": rng.choice(["education", "medical", "business", "home", "vehicle",
+                                            "personal"]),
+                     "default": int(rng.random() < 0.2)})
+    free = list(range(len(rows)))
+    rng.shuffle(free)
+    take = {"region_mess": 2, "missing_income": 2, "missing_employment": 2}
+    for kind in v["dirt"]:
+        for _ in range(take.get(kind, 1)):
+            r = rows[free.pop()]
+            if kind == "income_text":
+                r["income"] = f"{r['income']:,}"            # "52,300": text, not a number
+            elif kind == "age_text":
+                r["age"] = AGE_WORDS[rng.choice(sorted(AGE_WORDS))]
+            elif kind == "employment_text":
+                r["employment_years"] = "unknown"
+            elif kind == "negative_income":
+                r["income"] = -r["income"]
+            elif kind == "age_too_high":
+                r["age"] = rng.choice([150, 210, 999])
+            elif kind == "age_too_young":
+                r["age"] = rng.choice([7, 12, 15])
+            elif kind == "region_mess":
+                r["region"] = rng.choice(["  {} ", "{} ", " {}"]).format(
+                    rng.choice([r["region"].upper(), r["region"].lower()]))
+            elif kind == "missing_income":
+                r["income"] = ""
+            elif kind == "missing_employment":
+                r["employment_years"] = ""
+    keep = sum(1 for r in rows
+               if isinstance(r["age"], int) and 18 <= r["age"] <= 100
+               and not (isinstance(r["income"], int) and r["income"] < 0))
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, cols, lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+    return buf.getvalue(), keep
+
+
+def risk_band_source(roll):
+    v = variant(roll)["p01"]
+    f = set(v["faults"])
+    imp = f"import {v['unused_module']}\n" if "unused_import" in f else ""
+    name = "l" if "ambiguous_name" in f else "raw"
+    none_check = "notes == None" if "none_compare" in f else "notes is None"
+    unused = "    count = len(notes)\n" if "unused_variable" in f else ""
+    except_line = "except:" if "bare_except" in f else "except ValueError:"
+    if "long_line" in f:
+        msg = (f'    notes.append("score " + str(value) + " was checked against the Saffron Abacus Credit '
+               f'lending policy, version 2027.1, for the risk banding of roll {roll}")\n')
+    else:
+        msg = '    notes.append("score " + str(value) + " checked")\n'
+    # deliberately untidy layout for Black to fix
+    return (
+        f'"""Risk band for a credit score, owned by the Saffron Abacus Credit risk team."""\n'
+        f"{imp}\n"
+        f"def risk_band( score , notes = None ):\n"
+        f"    {name}=score\n"
+        f"    if {none_check}: notes=[]\n"
+        f"{unused}"
+        f"    try:\n"
+        f"        value=float( {name} )\n"
+        f"    {except_line}\n"
+        f"        return 'invalid'\n"
+        f"{msg}"
+        f"    if value>={v['low_from']}:\n"
+        f"        return 'low'\n"
+        f"    elif value >= {v['medium_from']}:\n"
+        f"        return 'medium'\n"
+        f"    return 'high'\n"
+    )
+
+
+def cmd_variant(_args):
+    roll = need_roll()
+    v = variant(roll)
+    print(f"{BOLD}Personal values for roll {roll}{END}")
+    p = v["p01"]
+    print(f"  P1  risk bands: low from {p['low_from']}, medium from {p['medium_from']}")
+    _, keep = incoming_batch(roll)
+    p = v["p02"]
+    print(f"  P2  incoming batch: {p['rows']} applications; after cleaning, {keep} must remain")
+    return 0
+
+
+# ---------------------------------------------------------------- start / update
+def fetch_upstream():
+    if os.environ.get("LAB_UPSTREAM_TAR"):  # teacher testing before a release
+        return tarfile.open(os.environ["LAB_UPSTREAM_TAR"], mode="r:gz")
+    url = f"https://codeload.github.com/{UPSTREAM}/tar.gz/refs/heads/main"
+    data = urllib.request.urlopen(url, timeout=60).read()
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+
+
+def members_under(tar, prefix):
+    for m in tar.getmembers():
+        parts = m.name.split("/", 1)
+        if len(parts) == 2 and parts[1].startswith(prefix) and m.isfile():
+            yield m, parts[1][len(prefix):]
+
+
+def self_update(tar):
+    for m, rest in members_under(tar, "tools/lab"):
+        if rest == "":
+            new = tar.extractfile(m).read()
+            target = ROOT / "tools" / "lab"
+            if not target.exists() or target.read_bytes() != new:
+                target.write_bytes(new)
+                target.chmod(0o755)
+                return True
+    return False
+
+
+def cmd_update(_args):
+    changed = self_update(fetch_upstream())
+    print("lab tool updated." if changed else "lab tool is already the newest version.")
+    return 0
+
+
+def cmd_start(args):
+    if len(args) != 1 or not re.fullmatch(r"p\d\d", args[0]):
+        print("Usage: lab start p01")
+        return 1
+    pxx = args[0]
+    roll = need_roll()
+    try:
+        tar = fetch_upstream()
+    except OSError as exc:
+        print(f"Could not reach GitHub: {exc}")
+        return 1
+    if self_update(tar):
+        print("lab tool updated first; running the new version.")
+        os.execv(sys.executable, [sys.executable, str(ROOT / "tools" / "lab"), "start", pxx])
+    files = list(members_under(tar, f"practicals/{pxx}/files/"))
+    guide = list(members_under(tar, f"practicals/{pxx}/README.md"))
+    if not files and not guide:
+        print(f"{pxx} is not released yet. Your teacher releases each practical in its week.")
+        return 1
+    added, kept = [], []
+    for m, rel in files:
+        target = ROOT / rel
+        if target.exists():
+            kept.append(rel)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(tar.extractfile(m).read())
+        added.append(rel)
+    for m, _ in guide:
+        doc = ROOT / "docs" / f"{pxx.upper()}.md"
+        doc.parent.mkdir(exist_ok=True)
+        doc.write_bytes(tar.extractfile(m).read())
+        added.append(f"docs/{pxx.upper()}.md")
+    if pxx == "p01":
+        target = ROOT / "src" / "loanrisk" / "risk_band.py"
+        if not target.exists():
+            target.write_text(risk_band_source(roll))
+            added.append("src/loanrisk/risk_band.py  (personal to roll %s)" % roll)
+    if pxx == "p02":
+        target = ROOT / "tests" / "data" / "incoming_batch.csv"
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(incoming_batch(roll)[0])
+            added.append("tests/data/incoming_batch.csv  (personal to roll %s)" % roll)
+        ignore = ROOT / ".gitignore"
+        text = ignore.read_text() if ignore.exists() else ""
+        if ".coverage" not in text:
+            ignore.write_text(text + ("" if text.endswith("\n") or not text else "\n")
+                              + ".coverage\ncoverage.xml\n")
+            added.append(".gitignore  (coverage files added)")
+    print(f"{BOLD}{pxx.upper()} files added to your repository:{END}")
+    for a in added:
+        print(f"  + {a}")
+    for k in kept:
+        print(f"  = {k}  (already there, not changed)")
+    lab = read_lab()
+    lab.setdefault("started", [])
+    if pxx not in lab["started"]:
+        lab["started"].append(pxx)
+    LAB_FILE.write_text(json.dumps(lab, indent=2) + "\n")
+    print(f"Open {BOLD}docs/{pxx.upper()}.md{END} for the steps.")
+    return 0
+
+
+# ---------------------------------------------------------------- doctor / init
+def cmd_init(args):
+    if len(args) != 1 or not re.fullmatch(r"\d{1,4}", args[0]):
+        print("Usage: lab init <roll number>   e.g. lab init 23")
+        return 1
+    lab = read_lab()
+    lab["roll"] = int(args[0])
+    LAB_FILE.write_text(json.dumps(lab, indent=2) + "\n")
+    print(f"{BOLD}Roll number {lab['roll']} saved in lab.json.{END}")
+    print("Your data, faults and targets in every practical come from this number.")
+    return 0
+
+
+def checks_doctor():
+    results = []
+    v = sys.version_info
+    results.append(show(v >= (3, 12), "Python 3.12 or newer", f"{v.major}.{v.minor}.{v.micro}"))
+    ok, out = run(["git", "--version"])
+    results.append(show(ok, "Git installed", out.replace("git version ", "")))
+    ok, out = run(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30)
+    results.append(show(ok, "Docker engine running", out if ok else "start or rebuild the codespace"))
+    if ok:
+        ok, _ = run(["docker", "run", "--rm", "hello-world"], timeout=120)
+        results.append(show(ok, "Docker can run a container"))
+    t = time.time()
+    try:
+        urllib.request.urlopen("https://pypi.org/simple/pip/", timeout=15).read(1)
+        results.append(show(True, "Internet and PyPI reachable", f"{time.time() - t:.1f} s"))
+    except OSError as exc:
+        results.append(show(False, "Internet and PyPI reachable", str(exc)[:60]))
+    mem_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    results.append(show(mem_gb >= 7, "Memory 7 GB or more", f"{mem_gb:.1f} GB"))
+    free_gb = shutil.disk_usage(ROOT).free / 1e9
+    results.append(show(free_gb >= 6, "Free disk 6 GB or more", f"{free_gb:.0f} GB"))
+    roll = read_roll()
+    results.append(show(roll is not None, "Roll number set", f"roll {roll}" if roll is not None else "run: lab init <roll>"))
+    return results
+
+
+def cmd_doctor(_args):
+    print(f"{BOLD}lab doctor: checking your workspace{END}")
+    return summary(checks_doctor(), "checks")
+
+
+# ---------------------------------------------------------------- GitHub helpers
+def github_repo():
+    ok, remote = run(["git", "remote", "get-url", "origin"])
+    m = re.search(r"github\.com[:/]([^/]+)/([^/.]+)", remote) if ok else None
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def github_api(path):
+    req = urllib.request.Request(f"https://api.github.com{path}",
+                                 headers={"Accept": "application/vnd.github+json"})
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    return json.loads(urllib.request.urlopen(req, timeout=30).read())
+
+
+# ---------------------------------------------------------------- checks
+def check_p00():
+    results = checks_doctor()
+    owner, name = github_repo()
+    roll = read_roll()
+    name_ok = name is not None and roll is not None and re.fullmatch(rf"mlops-lab-0*{roll}", name)
+    results.append(show(bool(name_ok), "Repository named mlops-lab-<roll>", name or "no GitHub remote"))
+    run(["git", "fetch", "-q", "origin"], timeout=60)
+    ok, out = run(["git", "show", "origin/HEAD:lab.json"])
+    results.append(show(ok and '"roll"' in out, "lab.json pushed to GitHub"))
+    return results
+
+
+def check_p01():
+    roll = need_roll()
+    v = variant(roll)["p01"]
+    results = []
+    flows = list((ROOT / ".github" / "workflows").glob("*.y*ml"))
+    text = "\n".join(f.read_text() for f in flows)
+    results.append(show(bool(flows), "Workflow file in .github/workflows",
+                        ", ".join(f.name for f in flows) or "none yet"))
+    results.append(show(re.search(r"^\s*push\s*:", text, re.M) and "pull_request" in text,
+                        "Workflow runs on push and pull_request"))
+    results.append(show("black --check" in text, "Workflow has a Black --check step"))
+    results.append(show(re.search(r"flake8\s+src", text), "Workflow has a Flake8 step"))
+    ok, out = run([sys.executable, "-m", "black", "--check", "src"])
+    if "No module named" in out:
+        out = 'Black not installed: pip install -e ".[dev]"'
+    results.append(show(ok, "Black finds nothing to reformat in src", "" if ok else out.splitlines()[-1]))
+    ok, out = run([sys.executable, "-m", "flake8", "src"])
+    if "No module named" in out:
+        ok, out = False, 'Flake8 not installed: pip install -e ".[dev]"'
+    results.append(show(ok and not out, "Flake8 reports no problems in src",
+                        "" if ok and not out else f"{len(out.splitlines())} problem(s)"))
+    behaviour = False
+    try:
+        sys.path.insert(0, str(ROOT / "src"))
+        from loanrisk.risk_band import risk_band
+        lo, me = v["low_from"], v["medium_from"]
+        behaviour = (risk_band(lo) == "low" and risk_band(lo - 1) == "medium"
+                     and risk_band(me) == "medium" and risk_band(me - 1) == "high"
+                     and risk_band("abc") == "invalid")
+    except Exception:
+        behaviour = False
+    results.append(show(behaviour, f"risk_band still gives your roll's bands (low from {v['low_from']})"))
+    owner, name = github_repo()
+    ok_sha, head = run(["git", "rev-parse", "HEAD"])
+    green = red_before = False
+    detail = ""
+    try:
+        runs = github_api(f"/repos/{owner}/{name}/actions/runs?branch=main&per_page=50")["workflow_runs"]
+        mine = [r for r in runs if r["head_sha"] == head]
+        green = any(r["conclusion"] == "success" for r in mine)
+        if not mine:
+            detail = "push your commit, then wait for the run"
+        elif any(r["status"] != "completed" for r in mine):
+            detail = "run still in progress, check again in a minute"
+        red_before = any(r["conclusion"] == "failure" for r in runs)
+    except OSError as exc:
+        detail = f"GitHub not reachable: {exc}"
+    results.append(show(green, "GitHub Actions run for your latest commit is green", detail))
+    results.append(show(red_before, "You saw a red (failed) run before fixing the code"))
+    return results
+
+
+MUTANT_PLUGIN = '''
+"""Loaded by lab check p02: replaces one cleaning function with a planted bug."""
+import os
+import loanrisk.clean as c
+
+REGIONS = getattr(c, "VALID_REGIONS", {"North", "South", "East", "West", "Central"})
+ORIG = {n: getattr(c, n) for n in ("normalise_region", "drop_invalid_rows", "fill_missing", "clean")}
+
+
+def region_no_strip(df):
+    out = df.copy()
+    out["region"] = out["region"].astype(str).str.title()
+    out.loc[~out["region"].isin(REGIONS), "region"] = "Unknown"
+    return out
+
+
+def _keep_rows(df, col, safe):
+    tmp = df.assign(**{col: safe, "_lab_row": range(len(df))})
+    kept = ORIG["drop_invalid_rows"](tmp)
+    return df.iloc[list(kept["_lab_row"])].reset_index(drop=True)
+
+
+def keeps_bad_age(df):
+    return _keep_rows(df, "age", 30)
+
+
+def keeps_negative_income(df):
+    return _keep_rows(df, "income", 1000.0)
+
+
+def no_employment_fill(df):
+    out = ORIG["fill_missing"](df)
+    out["employment_years"] = list(df["employment_years"])
+    return out
+
+
+def changes_input(df):
+    out = ORIG["clean"](df)
+    df["region"] = "Unknown"
+    return out
+
+
+TARGET = {"region_no_strip": "normalise_region", "keeps_bad_age": "drop_invalid_rows",
+          "keeps_negative_income": "drop_invalid_rows", "no_employment_fill": "fill_missing",
+          "changes_input": "clean"}
+name = os.environ["LAB_MUTANT"]
+setattr(c, TARGET[name], globals()[name])
+'''
+
+MUTANTS = [("region_no_strip", "normalise_region keeps the spaces"),
+           ("keeps_bad_age", "drop_invalid_rows keeps impossible ages"),
+           ("keeps_negative_income", "drop_invalid_rows keeps negative incomes"),
+           ("no_employment_fill", "fill_missing forgets employment_years"),
+           ("changes_input", "clean changes the table it was given")]
+
+
+def pytest_cmd(*extra):
+    return [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *extra]
+
+
+def check_p02():
+    roll = need_roll()
+    results = []
+    tests = sorted((ROOT / "tests").glob("test_*.py"))
+    code = "\n".join(t.read_text() for t in tests)
+    n_tests = len(re.findall(r"^\s*def test_", code, re.M))
+    results.append(show(n_tests >= 7, "At least 7 tests in tests/", f"{n_tests} found"))
+    results.append(show(re.search(r"^\s*@given\(", code, re.M), "A Hypothesis property test (@given)"))
+    suite_ok, out = run(pytest_cmd(), timeout=300)
+    last = out.splitlines()[-1] if out else ""
+    if "No module named pytest" in out:
+        last = 'pytest not installed: pip install -e ".[dev]"'
+    results.append(show(suite_ok, "All tests pass on your machine", last[:70]))
+
+    # 1. the cleaning code handles this roll's incoming batch
+    detail, good = "", False
+    try:
+        import pandas as pd
+        sys.path.insert(0, str(ROOT / "src"))
+        from loanrisk.clean import clean
+        text, keep = incoming_batch(roll)
+        out_df = clean(pd.read_csv(io.StringIO(text)))
+        num = ["age", "income", "employment_years"]
+        checks = {
+            f"{keep} rows remain": len(out_df) == keep,
+            "numbers are numeric": all(pd.api.types.is_numeric_dtype(out_df[c]) for c in num),
+            "no missing values": bool(out_df[num].notna().all().all()),
+            "ages 18 to 100": bool(out_df["age"].between(18, 100).all()),
+            "no negative income": bool((out_df["income"] >= 0).all()),
+            "known regions": set(out_df["region"]) <= VALID_REGIONS | {"Unknown"},
+        }
+        good = all(checks.values())
+        detail = "" if good else "not yet: " + ", ".join(k for k, v in checks.items() if not v)
+    except Exception as exc:  # the crash itself is what students must fix
+        detail = f"clean() crashed: {type(exc).__name__}: {str(exc)[:50]}"
+    results.append(show(good, f"clean() handles your incoming batch ({incoming_batch(roll)[1]} rows remain)",
+                        detail))
+
+    # 2. the tests catch planted bugs (only meaningful once the real code passes them)
+    import tempfile
+    caught = []
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "lab_mutant.py").write_text(MUTANT_PLUGIN)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([tmp, str(ROOT / "src")]))
+        for name, desc in (MUTANTS if suite_ok else []):
+            env["LAB_MUTANT"] = name
+            try:
+                out = subprocess.run(pytest_cmd("-x", "-p", "lab_mutant"), capture_output=True,
+                                     text=True, timeout=300, cwd=ROOT, env=env)
+                failed = out.returncode == 1
+            except subprocess.TimeoutExpired:
+                failed = False
+            caught.append(failed)
+            print(f"        {'caught' if failed else 'MISSED'}: {desc}")
+    detail = "make all tests pass first" if not suite_ok else (
+        "" if all(caught) else f"{sum(caught)}/5 caught")
+    results.append(show(suite_ok and all(caught), "Your tests catch the 5 planted bugs", detail))
+
+    # 3. coverage of clean.py
+    pct, detail = 0.0, ""
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp, "cov.json")
+        ok, out = run(pytest_cmd("--cov=loanrisk.clean", f"--cov-report=json:{report}"), timeout=300)
+        if report.exists():
+            pct = json.loads(report.read_text())["totals"]["percent_covered"]
+            detail = f"{pct:.0f} %"
+        elif "unrecognized arguments: --cov" in out:
+            detail = 'pytest-cov not installed: add it to the dev list in pyproject.toml'
+        else:
+            detail = "coverage could not be measured"
+    results.append(show(pct >= 70, "Tests cover at least 70 % of clean.py", detail))
+
+    # 4. the workflow lints the tests and runs them with a coverage gate
+    flows = list((ROOT / ".github" / "workflows").glob("*.y*ml"))
+    text = "\n".join(f.read_text() for f in flows)
+    results.append(show(re.search(r"black --check.*\btests\b", text) and re.search(r"flake8 .*\btests\b", text),
+                        "Workflow lints src and tests"))
+    results.append(show(re.search(r"\bpytest\b", text) and "--cov-fail-under" in text,
+                        "Workflow runs pytest with a coverage gate"))
+    ok, _ = run([sys.executable, "-m", "black", "--check", "src", "tests"])
+    ok2, out2 = run([sys.executable, "-m", "flake8", "src", "tests"])
+    results.append(show(ok and ok2 and not out2, "Black and Flake8 pass on src and tests"))
+
+    # 5. GitHub: work pushed, green now, and a run where the tests failed
+    _, dirty = run(["git", "status", "--porcelain", "--", "src", "tests", ".github", "pyproject.toml"])
+    run(["git", "fetch", "-q", "origin"], timeout=60)
+    _, ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"])
+    pushed = not dirty and ahead.strip() == "0"
+    results.append(show(pushed, "src, tests and the workflow are committed and pushed",
+                        "" if pushed else ("commit your changes" if dirty else "git push")))
+    owner, name = github_repo()
+    _, head = run(["git", "rev-parse", "HEAD"])
+    green = red_tests = False
+    detail = ""
+    try:
+        runs = github_api(f"/repos/{owner}/{name}/actions/runs?branch=main&per_page=50")["workflow_runs"]
+        mine = [r for r in runs if r["head_sha"] == head]
+        green = any(r["conclusion"] == "success" for r in mine)
+        if not mine:
+            detail = "push your commit, then wait for the run"
+        elif any(r["status"] != "completed" for r in mine):
+            detail = "run still in progress, check again in a minute"
+        for r in [r for r in runs if r["conclusion"] == "failure"][:10]:
+            jobs = github_api(f"/repos/{owner}/{name}/actions/runs/{r['id']}/jobs")["jobs"]
+            if any(j["conclusion"] == "failure" and "test" in j["name"].lower() for j in jobs):
+                red_tests = True
+                break
+    except OSError as exc:
+        detail = f"GitHub not reachable: {exc}"
+    results.append(show(green, "GitHub Actions run for your latest commit is green", detail))
+    results.append(show(red_tests, "You saw the test job fail in GitHub Actions before fixing"))
+    return results
+
+
+CHECKS = {"p00": ("workspace ready and roll number pushed", check_p00),
+          "p01": ("CI with Black and Flake8 on every push", check_p01),
+          "p02": ("tests for the cleaning code, run in CI with coverage", check_p02)}
+
+
+def cmd_check(args):
+    if len(args) != 1 or args[0] not in CHECKS:
+        print("Usage: lab check p00 | " + " | ".join(k for k in CHECKS if k != "p00"))
+        return 1
+    title, fn = CHECKS[args[0]]
+    print(f"{BOLD}lab check {args[0]}: {title}{END}")
+    results = fn()
+    code = summary(results)
+    if code == 0:
+        print(f"{GREEN}{BOLD}{args[0].upper()} complete.{END}")
+    return code
+
+
+def main():
+    commands = {"init": cmd_init, "doctor": cmd_doctor, "start": cmd_start, "variant": cmd_variant,
+                "check": cmd_check, "update": cmd_update}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+        print(__doc__)
+        return 1
+    return commands[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
