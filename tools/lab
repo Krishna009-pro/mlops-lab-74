@@ -10,6 +10,7 @@ lab update            get the newest version of this tool
 """
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -87,9 +88,12 @@ def variant(roll):
     dirt = [r2.choice(["income_text", "age_text", "employment_text"])]
     dirt += r2.sample(["negative_income", "age_too_high", "age_too_young", "region_mess",
                        "missing_income", "missing_employment"], 3)
+    r3 = random.Random(f"saffron-abacus-p03-{roll}")
     return {"p01": {"low_from": t1, "medium_from": t1 - rng.choice([60, 70, 80, 90]),
                     "faults": sorted(faults), "unused_module": module},
-            "p02": {"rows": r2.choice(range(14, 21)), "dirt": sorted(dirt)}}
+            "p02": {"rows": r2.choice(range(14, 21)), "dirt": sorted(dirt)},
+            "p03": {"seed": 3000 + roll, "rows": r3.choice(range(15_000_000, 19_000_001, 250_000)),
+                    "shift": r3.choice([0.1, 0.15, 0.2, 0.25, 0.3])}}
 
 
 AGE_WORDS = {30: "thirty", 40: "forty", 50: "fifty", 60: "sixty"}
@@ -194,6 +198,11 @@ def cmd_variant(_args):
     _, keep = incoming_batch(roll)
     p = v["p02"]
     print(f"  P2  incoming batch: {p['rows']} applications; after cleaning, {keep} must remain")
+    p = v["p03"]
+    print(f"  P3  dataset: {p['rows']:,} rows, seed {p['seed']}; version 2 has drift {p['shift']}")
+    print(f"      v1: python -m loanrisk.generate --rows {p['rows']} --seed {p['seed']} --out data/raw/loans_big.csv")
+    print(f"      v2: python -m loanrisk.generate --rows {p['rows']} --seed {p['seed']} --shift {p['shift']}"
+          " --out data/raw/loans_big.csv")
     return 0
 
 
@@ -281,6 +290,13 @@ def cmd_start(args):
             ignore.write_text(text + ("" if text.endswith("\n") or not text else "\n")
                               + ".coverage\ncoverage.xml\n")
             added.append(".gitignore  (coverage files added)")
+    if pxx == "p03":
+        ignore = ROOT / ".gitignore"
+        text = ignore.read_text() if ignore.exists() else ""
+        if "data/**/*.csv" not in text:
+            ignore.write_text(text + ("" if text.endswith("\n") or not text else "\n")
+                              + "# data lives in DVC, never in Git\ndata/**/*.csv\n")
+            added.append(".gitignore  (CSV files in data/ kept out of Git)")
     print(f"{BOLD}{pxx.upper()} files added to your repository:{END}")
     for a in added:
         print(f"  + {a}")
@@ -594,9 +610,190 @@ def check_p02():
     return results
 
 
+DATA = "data/raw/loans_big.csv"
+
+
+def pointer_md5(text):
+    m = re.search(r"md5:\s*([0-9a-f]{32})", text or "")
+    return m.group(1) if m else None
+
+
+def remote_has(md5s):
+    """Which of these md5s the default DVC remote holds, asked with the remote as it is set up now.
+
+    dvc status --cloud --all-commits reads each old commit's .dvc/config, so a repository that once
+    pointed at another storage fails there; asking for each version's md5 avoids that."""
+    py = sys.executable
+    exe = shutil.which("dvc")
+    if exe:
+        try:
+            first = Path(exe).open("rb").readline().decode(errors="ignore")
+            if first.startswith("#!") and "python" in first and not first.split()[0].endswith("env"):
+                py = first[2:].split()[0]
+        except OSError:
+            pass
+    code = ("import json, sys\nfrom dvc.repo import Repo\n"
+            "odb = Repo('.').cloud.get_remote_odb(hash_name='md5')\n"
+            "print(json.dumps({m: odb.exists(m) for m in sys.argv[1:]}))")
+    ok, out = run([py, "-c", code, *sorted(md5s)], timeout=600)
+    if ok:
+        try:
+            return json.loads(out.splitlines()[-1]), ""
+        except (ValueError, IndexError):
+            pass
+    lines = [l for l in out.splitlines() if l.strip()]
+    return None, (lines[-1] if lines else "dvc could not reach the storage")[:60]
+
+
+def dataset_is_yours(roll):
+    """The first rows of data/raw/loans_big.csv must be the ones this roll's generate command writes."""
+    v = variant(roll)["p03"]
+    path = ROOT / DATA
+    try:
+        with path.open() as fh:
+            head = [next(fh) for _ in range(2001)]
+    except (OSError, StopIteration):
+        return None
+    sys.path.insert(0, str(ROOT / "src"))
+    try:
+        from loanrisk.generate import make_loans
+    except Exception:
+        return None
+    for shift in (0.0, v["shift"]):
+        part = make_loans(min(1_000_000, v["rows"]), seed=v["seed"], shift=shift)
+        if part.head(2000).to_csv(index=False).splitlines(True) == head:
+            return "v1" if shift == 0.0 else "v2"
+    return False
+
+
+LOCAL_STORE = "/workspaces/dvc-storage"
+SECOND_COPY = "/workspaces/p03-second-copy"
+KEY_WORDS = r"connection_string|account_key|sas_token|AccountKey=|SharedAccessSignature"
+
+
+def file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(8 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def check_p03():
+    roll = need_roll()
+    v = variant(roll)["p03"]
+    results = []
+    ok, out = run(["dvc", "--version"])
+    results.append(show(ok, "DVC installed", out.splitlines()[-1] if ok else 'pip install "dvc[azure]==3.67.1"'))
+    config = (ROOT / ".dvc" / "config").read_text() if (ROOT / ".dvc" / "config").exists() else ""
+    remote = re.search(r"remote\s*=\s*(\S+)", config)
+    url = re.search(r"url\s*=\s*(\S+)", config)
+    url = url.group(1) if url else ""
+    local = url.rstrip("/") == LOCAL_STORE  # no Azure account: storage inside the codespace
+    results.append(show(remote and (url.startswith("azure://") or local), "DVC has a default remote",
+                        url or "run dvc init and dvc remote add -d"))
+    if local:
+        results.append(show(not str(ROOT).startswith(LOCAL_STORE) and os.path.isdir(LOCAL_STORE),
+                            "The storage folder is outside your repository (codespace storage)", LOCAL_STORE))
+    else:
+        name = re.search(r"account_name\s*=\s*([a-z0-9]{3,24})\s*$", config, re.M)
+        results.append(show(url == "azure://dvc" and name, "The remote points at your Azure storage account",
+                            name.group(1) if name else "dvc remote modify storage account_name <name>"))
+    _, tracked = run(["git", "ls-files", ".dvc/config.local"])
+    secret = re.search(KEY_WORDS, config) or tracked
+    results.append(show(not secret, "No key in Git (the key only in .dvc/config.local)",
+                        "remove the key from .dvc/config" if secret else ""))
+    ptr = ROOT / (DATA + ".dvc")
+    _, in_git = run(["git", "log", "--all", "--format=%h", "--", DATA])
+    results.append(show(ptr.exists() and not in_git, "loans_big.csv is tracked by DVC, never by Git",
+                        "" if ptr.exists() and not in_git else ("the CSV was committed to Git" if in_git
+                                                                else "run dvc add " + DATA)))
+    size = (ROOT / DATA).stat().st_size if (ROOT / DATA).exists() else 0
+    mine = dataset_is_yours(roll)
+    results.append(show(mine and size > 0.8e9, f"The dataset is yours ({v['rows']:,} rows, seed {v['seed']})",
+                        f"{mine}, {size / 1e9:.2f} GB" if mine else
+                        ("data/raw/loans_big.csv not found" if mine is None else "use the commands from lab variant")))
+    ok, out = run(["dvc", "status"], timeout=600)
+    results.append(show(ok and "up to date" in out, "Your file matches its pointer (dvc status)",
+                        "" if ok and "up to date" in out else (out.splitlines() or [""])[0][:60]))
+    ok, log = run(["git", "log", "--format=%H", "--", DATA + ".dvc"])
+    versions = {pointer_md5(run(["git", "show", f"{h}:{DATA}.dvc"])[1]) for h in log.split()} - {None}
+    if ptr.exists() and pointer_md5(ptr.read_text()):
+        versions.add(pointer_md5(ptr.read_text()))
+    held, err = remote_has(versions) if versions else ({}, "")
+    synced = bool(versions) and held is not None and all(held.values())
+    missing = sum(1 for v in (held or {}).values() if not v)
+    local_cfg = ROOT / ".dvc" / "config.local"
+    has_key = (local_cfg.exists() and "connection_string" in local_cfg.read_text()) \
+        or bool(os.environ.get("AZURE_STORAGE_CONNECTION_STRING"))
+    if not local and not synced and not err and not has_key:
+        err = "no key: give DVC your connection string (step 5)"
+    results.append(show(synced, "Every version is in your " + ("codespace storage" if local else "Azure storage")
+                        + " (dvc push)", "" if synced else (err or (f"{missing} version(s) missing: run dvc push"
+                                                                     if versions else "run dvc add and dvc push"))))
+    versions = {pointer_md5(run(["git", "show", f"{h}:{DATA}.dvc"])[1]) for h in log.split()} - {None}
+    results.append(show(len(versions) >= 2, "Two data versions committed", f"{len(versions)} found"))
+    head_ptr = pointer_md5(ptr.read_text()) if ptr.exists() else None
+    if local:
+        _, dirty = run(["git", "status", "--porcelain", "--", ".dvc", "data", ".dvcignore"])
+        run(["git", "fetch", "-q", "origin"], timeout=60)
+        _, ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"])
+        pushed = not dirty and ahead.strip() == "0"
+        results.append(show(pushed, "Pointer and DVC config are committed and pushed",
+                            "" if pushed else ("commit your changes" if dirty else "git push")))
+        copy = Path(SECOND_COPY) / DATA
+        same = copy.exists() and head_ptr and file_md5(copy) == head_ptr
+        results.append(show(same, "A second copy of the repository pulled your current version and the md5 matched",
+                            "" if same else ("pull again in " + SECOND_COPY if copy.exists()
+                                             else "clone into " + SECOND_COPY + " and run dvc pull")))
+        return results
+    flows = [f for f in (ROOT / ".github" / "workflows").glob("*.y*ml") if "dvc pull" in f.read_text()]
+    text = "\n".join(f.read_text() for f in flows)
+    results.append(show(flows and "secrets.AZURE_STORAGE_CONNECTION_STRING" in text and "md5sum -c" in text,
+                        "A workflow pulls the data with the key secret and checks the md5",
+                        ", ".join(f.name for f in flows) or "none yet"))
+    _, dirty = run(["git", "status", "--porcelain", "--", ".dvc", "data", ".github", ".dvcignore"])
+    run(["git", "fetch", "-q", "origin"], timeout=60)
+    _, ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"])
+    pushed = not dirty and ahead.strip() == "0"
+    results.append(show(pushed, "Pointer, DVC config and workflow are committed and pushed",
+                        "" if pushed else ("commit your changes" if dirty else "git push")))
+    owner, name = github_repo()
+    green = red = False
+    detail = ""
+    try:
+        runs = github_api(f"/repos/{owner}/{name}/actions/runs?per_page=100")["workflow_runs"]
+        data_runs = [r for r in runs if any(r.get("path", "").endswith(f.name) for f in flows)]
+        for r in data_runs:
+            if r["conclusion"] == "success":
+                _, old = run(["git", "show", f"{r['head_sha']}:{DATA}.dvc"])
+                if pointer_md5(old) == head_ptr:
+                    green = True
+                    break
+        red = any(r["conclusion"] == "failure" for r in data_runs)
+        for r in data_runs:  # "Re-run jobs" replaces the result; the first attempt keeps the red one
+            if red:
+                break
+            for n in range(1, r.get("run_attempt", 1)):
+                first = github_api(f"/repos/{owner}/{name}/actions/runs/{r['id']}/attempts/{n}")
+                if first.get("conclusion") == "failure":
+                    red = True
+                    break
+        if not data_runs:
+            detail = "push the workflow, then wait for the run"
+        elif not green and any(r["status"] != "completed" for r in data_runs):
+            detail = "run still in progress, check again in a minute"
+    except OSError as exc:
+        detail = f"GitHub not reachable: {exc}"
+    results.append(show(green, "GitHub Actions pulled your current version and the md5 matched", detail))
+    results.append(show(red, "You saw the data job fail before the key was added"))
+    return results
+
+
 CHECKS = {"p00": ("workspace ready and roll number pushed", check_p00),
           "p01": ("CI with Black and Flake8 on every push", check_p01),
-          "p02": ("tests for the cleaning code, run in CI with coverage", check_p02)}
+          "p02": ("tests for the cleaning code, run in CI with coverage", check_p02),
+          "p03": ("a 1 GB dataset versioned with DVC on Azure, pulled in CI", check_p03)}
 
 
 def cmd_check(args):
