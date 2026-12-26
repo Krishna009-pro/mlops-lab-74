@@ -1,0 +1,5 @@
+[core]
+    remote = storage
+['remote "storage"']
+    url = azure://dvc
+    account_name = saffron74kp
