@@ -1,0 +1,25 @@
+name: data
+on:
+  push:
+    paths: ["data/**.dvc", ".dvc/config", ".github/workflows/data.yml"]
+  workflow_dispatch:
+
+jobs:
+  pull:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install "dvc[azure]==3.67.1"
+      - name: Pull the data from Azure
+        env:
+          AZURE_STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+        run: dvc pull
+      - name: Same bytes as the pointer
+        run: |
+          ls -lh data/raw/
+          MD5=$(awk '/md5:/{print $3}' data/raw/loans_big.csv.dvc)
+          echo "$MD5  data/raw/loans_big.csv" | md5sum -c -
